@@ -9,7 +9,23 @@ logger    = logging.getLogger(__name__)
 _scheduler = None
 
 
+def _parse_dt(value):
+    """Konvèti yon string ISO an datetime UTC (sipòte 'Z' ak datetime san timezone)."""
+    dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def distribute_monthly_profits():
+    """
+    Chak plan aktif touche 7% (Config.MONTHLY_PROFIT_RATE) chak 30 jou, pandan
+    term_months (3 mwa pa defo). Nan dènye peman an, kapital la retounen sou balans HTG
+    epi plan an vin 'completed' (li pa peye ankò).
+    Pwofi a ajoute SOU BALANS GOUD (balance_htg) — JAMAIS sou balans USDT.
+    Dat referans lan = dènye peman (last_profit_date), oswa dat aktivasyon plan an
+    (start_date) si poko gen peman. Konsa yon plan ki fenk aktive pa touche touswit.
+    """
     try:
         from utils.supabase_client import get_admin_supabase
         db     = get_admin_supabase()
@@ -19,32 +35,81 @@ def distribute_monthly_profits():
         investments = result.data or []
         paid        = 0
         for inv in investments:
-            last_paid = inv.get('last_profit_date')
-            if last_paid:
-                last_paid_dt = datetime.fromisoformat(last_paid.replace('Z', '+00:00'))
-                if last_paid_dt > cutoff:
-                    continue
-            profit  = round(inv['amount'] * Config.DAILY_PROFIT_RATE, 2)  # 7% mansyèl
-            user_id = inv['user_id']
+            ref_date = inv.get('last_profit_date') or inv.get('start_date') or inv.get('created_at')
+            if ref_date:
+                try:
+                    if _parse_dt(ref_date) > cutoff:
+                        continue
+                except Exception:
+                    pass
+            principal   = round(float(inv['amount']), 2)
+            profit      = round(principal * Config.MONTHLY_PROFIT_RATE, 2)  # 7% mansyèl (HTG)
+            user_id     = inv['user_id']
+            term_months = int(inv.get('term_months') or 3)
+            months_paid = int(inv.get('months_paid') or 0) + 1
+            finished    = months_paid >= term_months   # dènye mwa a → retounen kapital la tou
+
             prof_res = db.table('profiles').select('balance_htg').eq('id', user_id).execute()
             if not prof_res.data:
                 continue
-            new_balance = round((prof_res.data[0].get('balance_htg') or 0) + profit, 2)
-            db.table('profiles').update({'balance_htg': new_balance}).eq('id', user_id).execute()
-            db.table('investments').update({
+
+            # 1) Make plan an dabò (pou pa peye de fwa si yon etap apre echwe)
+            inv_update = {
                 'last_profit_date': now.isoformat(),
-                'total_earned':     round((inv.get('total_earned') or 0) + profit, 2)
-            }).eq('id', inv['id']).execute()
+                'total_earned':     round(float(inv.get('total_earned') or 0) + profit, 2),
+                'months_paid':      months_paid,
+            }
+            if finished:
+                inv_update['status'] = 'completed'
+            db.table('investments').update(inv_update).eq('id', inv['id']).execute()
+
+            # 2) Kredite pwofi (+ kapital si se dènye mwa a) sou balans HTG
+            credit      = round(profit + (principal if finished else 0), 2)
+            new_balance = round(float(prof_res.data[0].get('balance_htg') or 0) + credit, 2)
+            db.table('profiles').update({'balance_htg': new_balance}).eq('id', user_id).execute()
+
+            if finished:
+                db.table('transactions').insert({
+                    'user_id':     user_id,
+                    'type':        'investment_return',
+                    'amount':      principal,
+                    'description': f"Kapital {principal:,.0f} HTG retounen sou balans HTG — plan {inv.get('plan_name','Plan')} fini ({term_months} mwa)",
+                    'status':      'completed',
+                    'created_at':  now.isoformat(),
+                }).execute()
+                try:
+                    db.table('htg_transactions').insert({
+                        'user_id':     user_id,
+                        'type':        'investment_return',
+                        'amount_htg':  principal,
+                        'description': f"Kapital plan {inv.get('plan_name','Plan')} retounen ({principal:,.0f} HTG)",
+                        'status':      'completed',
+                        'created_at':  now.isoformat(),
+                    }).execute()
+                except Exception as e:
+                    logger.error(f'[Scheduler] htg_transactions return log error: {e}')
+
             db.table('transactions').insert({
                 'user_id':     user_id,
                 'type':        'monthly_profit',
                 'amount':      profit,
-                'description': f"7% mansyèl sou {inv['amount']:,} HTG ({inv.get('plan_name','Plan')})",
+                'description': f"7% mansyèl sou {inv['amount']:,} HTG ({inv.get('plan_name','Plan')}) — kredite sou balans HTG: +{profit:,.2f} HTG",
                 'status':      'completed',
                 'created_at':  now.isoformat(),
             }).execute()
+            try:
+                db.table('htg_transactions').insert({
+                    'user_id':     user_id,
+                    'type':        'monthly_profit',
+                    'amount_htg':  profit,
+                    'description': f"7% mansyèl sou plan {inv.get('plan_name','Plan')} ({inv['amount']:,} HTG)",
+                    'status':      'completed',
+                    'created_at':  now.isoformat(),
+                }).execute()
+            except Exception as e:
+                logger.error(f'[Scheduler] htg_transactions log error: {e}')
             paid += 1
-        logger.info(f'[Scheduler] Paid monthly profits to {paid} investment(s).')
+        logger.info(f'[Scheduler] Paid monthly profits (HTG) to {paid} investment(s).')
     except Exception as e:
         logger.error(f'[Scheduler] Error: {e}')
 
@@ -210,10 +275,12 @@ def start_scheduler():
     if _scheduler is not None:
         return
     _scheduler = BackgroundScheduler(daemon=True)
+    # Woule chak 6 èdtan: distribute_monthly_profits() peye yon plan sèlman lè
+    # 30 jou fin pase depi dènye peman an (oswa depi aktivasyon an).
     _scheduler.add_job(
         distribute_monthly_profits,
         trigger='interval',
-        days=30,
+        hours=6,
         id='monthly_profits',
         replace_existing=True,
         next_run_time=datetime.now(),
