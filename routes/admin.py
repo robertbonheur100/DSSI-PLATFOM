@@ -93,6 +93,37 @@ def dashboard():
         total_balance = sum(float(u.get('balance') or 0) for u in users)
         invested_vol  = sum(float(i.get('amount')  or 0) for i in active_invs)
 
+        # ── Itilizate ki gen plan Goud (pou opsyon "Retire USDT" la) ──
+        inv_by_user = {}
+        for i in investments:
+            uid_ = i.get('user_id')
+            if not uid_:
+                continue
+            slot = inv_by_user.setdefault(uid_, {'count': 0, 'active': 0, 'invested': 0.0, 'earned': 0.0})
+            slot['count']    += 1
+            slot['invested'] += float(i.get('amount') or 0)
+            slot['earned']   += float(i.get('total_earned') or 0)
+            if i.get('status') == 'active':
+                slot['active'] += 1
+
+        plan_users = []
+        for u in users:
+            info = inv_by_user.get(u['id'])
+            if not info:
+                continue
+            plan_users.append({
+                'id':          u['id'],
+                'username':    u.get('username', '—'),
+                'email':       u.get('email', '—'),
+                'balance':     float(u.get('balance') or 0),
+                'balance_htg': float(u.get('balance_htg') or 0),
+                'plans':       info['count'],
+                'active':      info['active'],
+                'invested':    info['invested'],
+                'earned':      info['earned'],
+            })
+        plan_users.sort(key=lambda x: x['balance'], reverse=True)
+
         return render_template('admin.html',
             users=users,
             deposits=deposits,
@@ -123,6 +154,7 @@ def dashboard():
             smm_provider_map=smm_provider_map,
             smm_service_map=smm_service_map,
             pending_smm=pending_smm,
+            plan_users=plan_users,
         )
 
     except Exception as e:
@@ -258,6 +290,71 @@ def adjust_balance():
     _log(db, 'adjust_balance', uid, f'Adjusted ${amount} — {reason}', now)
     flash(f'Balance adjusted by ${amount}.', 'success')
     return redirect(url_for('admin.dashboard'))
+
+
+# ─────────────────────────────────────────────
+# RETIRE USDT SOU BALANS ITILIZATE (erè pwofi plan Goud)
+# Pwofi plan Goud yo dwe antre sou balans HTG, pa sou balans USDT.
+# Opsyon sa a pèmèt admin retire USDT ki te mete sou balans USDT
+# itilizate ki gen plan Goud yo (yon kantite oswa tout balans USDT a).
+# ─────────────────────────────────────────────
+@admin_bp.route('/reclaim-usdt', methods=['POST'])
+@admin_required
+def reclaim_usdt():
+    db  = get_admin_supabase()
+    now = _now()
+    back = url_for('admin.dashboard') + '#tab-reclaim-usdt'
+
+    try:
+        uid         = request.form.get('user_id', '').strip()
+        reclaim_all = request.form.get('reclaim_all') == 'on'
+        reason      = request.form.get('reason', '').strip() or 'Retire USDT ki te mete pa erè sou plan Goud'
+
+        if not uid:
+            flash('Chwazi yon itilizate.', 'error')
+            return redirect(back)
+
+        profs = _q(lambda: db.table('profiles').select('username, balance').eq('id', uid).execute())
+        if not profs:
+            flash('Itilizate pa jwenn.', 'error')
+            return redirect(back)
+
+        username = profs[0].get('username', '—')
+        balance  = float(profs[0].get('balance') or 0)
+
+        if reclaim_all:
+            amount = balance
+        else:
+            amount = float(request.form.get('amount', 0) or 0)
+
+        if amount <= 0:
+            flash('Pa gen USDT pou retire (kantite a dwe plis ke zewo).', 'error')
+            return redirect(back)
+
+        if amount > balance + 1e-9:
+            flash(f'Kantite a ({amount:.2f}) pi gran pase balans USDT itilizate a ({balance:.2f}).', 'error')
+            return redirect(back)
+
+        new_bal = round(max(balance - amount, 0), 6)
+        db.table('profiles').update({'balance': new_bal}).eq('id', uid).execute()
+
+        db.table('transactions').insert({
+            'user_id':     uid,
+            'type':        'admin_usdt_reclaim',
+            'amount':      -round(amount, 6),
+            'description': f'Admin retire ${amount:.2f} USDT — {reason}',
+            'status':      'completed',
+            'created_at':  now,
+        }).execute()
+
+        _log(db, 'reclaim_usdt', uid, f'Retire ${amount:.2f} USDT sou {username} — {reason}', now)
+        flash(f'${amount:.2f} USDT retire sou balans {username}. Nouvo balans USDT: ${new_bal:.2f}.', 'success')
+
+    except Exception as e:
+        logger.exception(f'Reclaim USDT error: {e}')
+        flash(f'Erè retire USDT: {type(e).__name__}: {e}', 'error')
+
+    return redirect(back)
 
 
 # ─────────────────────────────────────────────
